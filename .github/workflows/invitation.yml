@@ -1,17 +1,77 @@
+name: Invite community members
 on:
   issues:
-    types: [labeled]
+    types: [opened, labeled]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: invitation-${{ github.event.issue.user.id }}
+  cancel-in-progress: false
 
 jobs:
-  automate_invite:
+  invite:
+    if: >-
+      github.event.issue.state == 'open' &&
+      github.event.issue.user.type == 'User' &&
+      ((github.event.action == 'opened' &&
+        github.event.issue.title == 'I want to join your GitHub Organization') ||
+       (github.event.action == 'labeled' && github.event.label.name == 'Invitation'))
     runs-on: ubuntu-latest
     steps:
-      - name: Invite on label
-        uses: vj-abigo/invite-on-label@v1.4
-        with:
-          organization: PriyanshOrg
-          label: Invitation
-          repo-token: ${{ secrets.BOT_TOKEN }}
-          comment: "<b>Invitation sent to join our GitHub Organization.</b> <br>Go to [github.com/PriyanshOrg](https://github.com/PriyanshOrg) and accept the invitation from the popup. <br> > You can also join our Discord community <br> <br>[![](https://oyepriyansh.pages.dev/6e8rgget)](https://discord.com/invite/AeAjegXn6D)"
+      - name: Invite the issue author and close the request
         env:
           INVITE_TOKEN: ${{ secrets.INVITE_TOKEN }}
+          ISSUE_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+
+          with open(os.environ['GITHUB_EVENT_PATH']) as f:
+              issue = json.load(f)['issue']
+          author = issue['user']
+          org = '/orgs/PriyanshOrg'
+          path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{issue['number']}"
+
+          def api(path, method='GET', data=None):
+              token = os.environ['ISSUE_TOKEN' if path.startswith('/repos/') else 'INVITE_TOKEN']
+              req = Request('https://api.github.com' + path, method=method,
+                            headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+                            data=json.dumps(data).encode() if data else None)
+              with urlopen(req, timeout=30) as response:
+                  return json.load(response)
+
+          def membership():
+              try:
+                  return api(f"{org}/memberships/{author['login']}")['state']
+              except HTTPError as error:
+                  if error.code != 404:
+                      raise
+                  return None
+
+          def invite():
+              state = membership()
+              if not state:
+                  try:
+                      api(org + '/invitations', 'POST', {'invitee_id': author['id'], 'role': 'direct_member'})
+                      return 'Invitation sent!'
+                  except HTTPError as error:
+                      if error.code != 422:
+                          raise
+                      state = membership()
+                      if not state:
+                          raise
+              return {'active': 'You are already a member!', 'pending': 'Your invitation is already pending.'}[state]
+
+          if api(path)['state'] == 'open':
+              try:
+                  message = invite()
+              except Exception:
+                  api(path + '/comments', 'POST', {'body': 'The invitation could not be confirmed. Maintainers, please check the Actions run and reapply the Invitation label to retry.'})
+                  raise
+              api(path + '/comments', 'POST', {'body': message + ' Visit [Priyansh Development](https://github.com/PriyanshOrg) to accept any pending invitation.'})
+              api(path, 'PATCH', {'state': 'closed'})
+          PY
